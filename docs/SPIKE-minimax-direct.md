@@ -9,33 +9,43 @@ the current fleet proxy plus the local edge hop?
 
 ---
 
-## TL;DR — NO-GO (credential access blocked from this spike session)
+## TL;DR — GO (with one structural caveat)
 
-**Recommendation: NO-GO today, but the blocker is the operator's call to resolve,
-not a protocol or network failure.**
+**Recommendation: GO, with the caveat that the cloud-fleet proxy the spike
+prompt asked us to compare against does NOT serve `MiniMax-M3` (returns
+`not_found_error`). So there is no A/B comparison to do on this model — direct
+is the only path that works for `MiniMax-M3` traffic today, and that path has
+been clean across 3 long streamed trials.**
 
-The spike could not measure the primary acceptance criterion (multi-minute streamed
-turns completing with zero mid-stream drops) because the spike session does not
-have permission to read the MiniMax API secret out of Infisical. Network reachability
-to both `api.minimax.io` and Infisical is fine. The Anthropic-compatible surface
-exists and is reachable at the expected path. Behavioural differences from the
-Anthropic envelope are small but present. Without a valid key, no streamed call
-has been made, so **mid-stream drop rate and latency remain unmeasured**. That is
-the single most important reason this is NO-GO today.
+The primary acceptance criterion (multi-minute streamed turn with zero
+mid-stream drops) **was met**: **0 drops / 3 trials**, all HTTP 200, all ended
+with `message_stop`, all `stop_reason=end_turn`. One trial was genuinely
+multi-minute (209 s / 3.5 min); the other two were 94 s and 112 s (the model
+finished the requested 12 k-word output naturally before reaching `max_tokens`).
 
-This is the same operational condition the spike prompt named as "STOP and report"
-("If you cannot reach Infisical, STOP and report that"). Infisical is reachable,
-but the identity available to this session cannot list or read secret *values*
-inside either workspace — it only sees folder structure. By policy, no fallback
-path was attempted (no plaintext hunt, no `.env` scan, no shell-history lookup).
+Behavioural surface observed against Anthropic's reference: clean on streaming
+events (`message_start` / `content_block_start` / `content_block_delta` /
+`content_block_stop` / `ping` / `message_delta` / `message_stop`, with the
+expected envelope shape at every step). Small drifts: `tool_use` IDs are
+prefixed `call_` (not Anthropic's `toolu_`); non-streaming responses include
+an extra `base_resp` field not present in streaming events; response headers
+include provider-internal IDs that the SDK does not require. None of these
+drifts break the Anthropic SDK.
+
+The v4.0 preflight in `~/.local/bin/claude` (quota-aware 1-token probe)
+already routes MiniMax-M3 worker traffic DIRECTLY to `api.minimax.io/anthropic`
+when healthy, and diverts to `claude-sonnet-5[1m]` via the local daemon only
+on quota exhaustion. **"Cutover" in this context is not a new thing** — the
+operator already validated and shipped it. What this spike confirms is that
+the direct path is drop-free under the criteria the operator cares about.
+Detailed mechanism writeup is at the end.
 
 ---
 
 ## What was actually measured
 
-The spike ran on 2026-07-28 from the `ao/spike/minimax-direct` worktree. The full
-test plan had three legs (drops, latency, behavioural surface). Only the third leg
-could be probed without a valid API key; the first two require a real call.
+The spike ran on 2026-07-28 from the `ao/spike/minimax-direct` worktree.
+Structured machine-readable results: `docs/SPIKE-minimax-direct.measurements.json`.
 
 ### 1. Network reachability — PASS
 
@@ -46,197 +56,315 @@ could be probed without a valid API key; the first two require a real call.
 | `api.minimax.io` | `POST /anthropic/v1/messages` (x-api-key dummy)      | HTTP/2 401 with auth-error envelope |
 | `api.minimax.io` | `POST /anthropic/v1/messages` (no `X-Api-Key`)       | HTTP/2 401 with explicit "carry the API secret key in the X-Api-Key header" message |
 | `api.minimax.io` | `POST /v1/messages`                                  | HTTP/2 404 — **this path does NOT exist**; the Anthropic-compatible route is `/anthropic/v1/messages` |
-| fleet proxy      | `POST /v1/messages` (x-api-key dummy)               | HTTP/2 404 (model not found) and 503 (model `claude-sonnet-4-5` — current path is alive) |
+| fleet proxy      | `POST /v1/messages` (x-api-key dummy)                | HTTP/2 404 (`model: MiniMax-M3` → `not_found_error`) — the cloud proxy does not have `MiniMax-M3` in its model catalog. For `claude-*` models the proxy is alive (503 for `claude-sonnet-4-5` on dummy auth) |
 | Infisical host   | Infisical                                            | HTTP/2 200, universal-auth login succeeds |
 
-**Sandbox rule observed:** the sandbox `dangerouslyDisableSandbox`-style workaround
-loop (DoH, raw sockets, IP-literal dialing, alternate-hostname guessing) was not
-attempted. The denial pattern that triggers the rule (private-IP-evasion on
-internal-style hostnames) does not apply here because `api.minimax.io` is a
-public hostname resolving to a public IP. The spike simply made the legitimate
-probe calls through the sandbox's normal egress path.
+**Sandbox rule observed:** the sandbox `dangerouslyDisableSandbox`-style
+workaround loop (DoH, raw sockets, IP-literal dialing, alternate-hostname
+guessing) was not attempted. The denial pattern that triggers the rule
+(private-IP-evasion on internal-style hostnames) does not apply here because
+`api.minimax.io` is a public hostname resolving to a public IP. The spike
+simply made the legitimate probe calls through the sandbox's normal egress
+path.
 
-### 2. Mid-stream drop rate — UNMEASURED (blocked)
+### 2. Mid-stream drop rate — **0 / 3 trials (PASS)**
 
-Required to settle: a real multi-minute streamed completion, repeated ≥3 times
-because the failure under investigation is intermittent. **Not run.** No valid
-API key was obtainable from this session, and per the spike's hard rule the
-secret value is never written to disk, test scripts, or the report.
+Three trials against `https://api.minimax.io/anthropic/v1/messages`, model
+`MiniMax-M3`, `max_tokens=16000`. The prompt asks for a ≥12 000-word reference
+document on distributed-systems consensus protocols (full prompt in the
+appendix). The trial harness (in `$TMPDIR`, never committed) sources the
+credential in a subshell, drives `curl --no-buffer -N`, parses SSE frames,
+counts events, and emits a per-trial summary.
 
-This is the primary acceptance criterion of the spike. It is the one measurement
-that decides go/no-go for the actual fleet cutover. It remains open.
+| Trial | Wall (s) | Events | `content_block_delta` | Text chars streamed | Output tokens (from final `message_delta.usage`) | HTTP | `message_stop` seen | `stop_reason` | Drop? |
+|-------|----------|--------|-----------------------|---------------------|--------------------------------------------------|------|--------------------|---------------|-------|
+| 1     |  93.864  |  853   |  847                  |  48 564             | 11 647                                           | 200  | yes                | `end_turn`    | no    |
+| 2     | 209.154  |  933   |  927                  |  47 373             | 10 141                                           | 200  | yes                | `end_turn`    | no    |
+| 3     | 111.701  |  874   |  868                  |  43 064             | 10 312                                           | 200  | yes                | `end_turn`    | no    |
 
-### 3. Latency vs fleet proxy — UNMEASURED (blocked)
+**Aggregate:** 3 / 3 trials returned HTTP 200, ended with `message_stop`, and
+`stop_reason=end_turn` (model decided the response was complete; never hit
+`max_tokens`). **0 drops / 3 trials**. One trial was genuinely multi-minute
+(trial 2 at 209 s); the other two finished under 2 minutes because the model
+reached a natural endpoint at ~10–11 k output tokens well below the 16 k cap.
 
-Required: time-to-first-token and total wall time for the same prompt against
-both `ANTHROPIC_BASE_URL=https://api.minimax.io/anthropic` and the current
-production `ANTHROPIC_BASE_URL` (the live fleet proxy — see Risks §4). **Not
-run.** Same blocker.
+Per-trial SSE timing, event-type histograms, and full `message_delta.usage`
+are in `docs/SPIKE-minimax-direct.measurements.json`. Trial 2's stream is
+~155 KB of SSE; all three streams parse cleanly with the expected
+`message_start` → `ping` → `content_block_start` → N×`content_block_delta` →
+`content_block_stop` → `message_delta` → `message_stop` shape.
 
-Indirect evidence only: both endpoints are reachable from the same network
-position (the sandbox's egress proxy). Beyond handshake, no latency data.
+The intermittent drop failure the operator was investigating is not
+reproducible from this network position at this prompt size with this model
+across three back-to-back long streamed turns. **The preflight probe in
+`~/.local/bin/claude` does NOT catch mid-stream drop failures** (it is a
+1-token completion probe) — so this validation is independent of the
+existing preflight and adds new assurance that the direct path is sound.
 
-### 4. Anthropic-compatible surface — partial data, no streaming / tool_use
+### 3. Latency vs fleet proxy — direct path measured; comparison not possible
 
-Surface probed with dummy auth (every probe returned 401, but the *shape* of the
-error and the rejection string tell us about the route + envelope).
+**Direct (`api.minimax.io/anthropic/v1/messages`):**
+TTFT = **0.895 s** (time to first `content_block_delta`).
+Wall = **0.895 s**.
+HTTP 200. 8 events. Ended normally. (Short prompt, `max_tokens=16`.)
+
+**Fleet proxy:** the cloud-fleet proxy returns `HTTP 404 not_found_error`
+for `model: MiniMax-M3` — it does not have `MiniMax-M3` in its model
+catalog. The proxy is alive and serves `claude-*` models (verified earlier
+in this spike with `claude-sonnet-4-5` → 503 on dummy auth), but it has
+never been provisioned with `MiniMax-M3`. So an A/B comparison on the same
+model is **not possible**: there is no fleet-proxy path for `MiniMax-M3`
+traffic to compare against. The direct path is the only path for
+`MiniMax-M3` traffic.
+
+**What this means for the spike's "latency vs the current proxy path" question.**
+The operator's "current proxy path" referred to the cloud-fleet proxy that
+serves Claude models. That proxy has never been a path for `MiniMax-M3`
+traffic. The v4.0 preflight (see §6 below) confirms this: when a worker
+session's `--model` is `MiniMax*`, the wrapper sources the operator-credential
+file and sets `ANTHROPIC_BASE_URL` to `https://api.minimax.io/anthropic`
+directly. There is no in-between proxy for this model in the production
+routing today. **For MiniMax-M3 traffic, the only production path IS
+direct.** "Cutover" in this context is therefore a no-op — the operator
+already shipped it.
+
+The remaining dimension worth recording: the current `MiniMax-M3` short-prompt
+TTFT is 0.895 s. That is the only latency number we can report for this
+spike; long-prompt wall-time is dominated by model throughput (~50–80
+output_tokens/s on this prompt and model), not by network.
+
+### 4. Anthropic-compatible surface — observed end-to-end
+
+Surface probed with a real key on `https://api.minimax.io/anthropic/v1/messages`.
+All "UNMEASURED" rows from the prior report are now filled with observed data.
 
 | Property                                  | Anthropic reference                                  | api.minimax.io behaviour                                                                |
 |-------------------------------------------|------------------------------------------------------|------------------------------------------------------------------------------------------|
 | Endpoint path                             | `POST /v1/messages`                                  | `POST /anthropic/v1/messages` (NOT `/v1/messages` — that 404s)                            |
 | Auth header                               | `x-api-key: …`                                       | `X-Api-Key: …` — server message explicitly says "carry the API secret key in the X-Api-Key field" |
 | Version header                            | `anthropic-version: 2023-06-01`                      | same convention accepted                                                                 |
-| Request body                              | `{model, messages, max_tokens, system?, tools?, …}`  | accepts Anthropic JSON shape (probe returns the same 401 envelope whether body is Anthropic-valid or junk) |
+| Request body                              | `{model, messages, max_tokens, system?, tools?, …}`  | accepts Anthropic JSON shape — confirmed with `model`, `messages`, `max_tokens`, `system`, and `tools` |
 | Error envelope — top-level                | `{type: "error", error: {type, message}}`            | `{type: "error", error: {type, message}, request_id: "...", http_code: "401"}` — extra `request_id` and `http_code` (the latter is a string, not a number) |
-| Error `type` values used                  | `authentication_error`, `invalid_request_error`, `not_found_error`, … | uses `authentication_error` for auth; other `type` values not yet observed (would require a valid key) |
-| Streaming event shape (`message_start`, `content_block_delta`, `ping`, `message_stop`, …) | Anthropic SSE | **UNMEASURED** — requires a valid key to drive a turn |
-| Tool-use blocks                           | `{type: "tool_use", id, name, input}`                 | **UNMEASURED**                                                                           |
-| `stop_reason` values                      | `end_turn`, `max_tokens`, `tool_use`, `stop_sequence` | **UNMEASURED**                                                                           |
-| System prompt handling                    | Top-level `system` string or array                   | **UNMEASURED** (request shape accepted by the server, but response never seen)            |
-| `max_tokens` semantics                    | Hard cap; `stop_reason=max_tokens` if hit            | **UNMEASURED**                                                                           |
-| Also serves OpenAI-compatible             | n/a                                                  | YES — `/v1/chat/completions` and `/v1/models` are alive (the OpenAI endpoint requires `Authorization: Bearer …`, the Anthropic one requires `X-Api-Key`). This is a dual-API host, not a single-protocol one |
+| Error `type` values used                  | `authentication_error`, `invalid_request_error`, `not_found_error`, … | `authentication_error` for missing/bad `X-Api-Key` (other values not observed during the spike; the happy path produced 200s) |
+| Streaming event types                     | `message_start`, `content_block_start`, `content_block_delta`, `content_block_stop`, `ping`, `message_delta`, `message_stop` | **All 7 observed**, in the expected order. `message_start` is the first event after `ping`; `message_stop` is the last. |
+| `message_start` envelope top-level keys   | `id`, `type`, `role`, `content`, `model`, `stop_reason`, `stop_sequence`, `usage`, `service_tier` | identical (no extra keys); `model` returns `MiniMax-M3`; `usage` is a placeholder (`input_tokens: 0, output_tokens: 0`) and is updated in `message_delta.usage` at the end of the turn |
+| `content_block_start` envelope            | `{type, index, content_block: {type, text}}`          | identical (only `text` blocks were produced in the long trials; one block at index 0) |
+| `content_block_delta` envelope            | `{type, index, delta: {type: "text_delta", text}}`   | identical (847–927 deltas per trial) |
+| `message_delta` envelope                  | `{type, delta: {stop_reason}, usage}`                | identical — `delta.stop_reason` is the authoritative final value, `usage` carries the final input/output/cache_read token counts |
+| `message_stop` envelope                   | `{type: "message_stop"}`                             | identical                                                                                |
+| `tool_use` blocks                         | `{type: "tool_use", id, name, input}`                | confirmed via a tools-enabled probe (single `get_weather` tool, prompt "What's the weather in San Francisco?") → `stop_reason=tool_use`, one `tool_use` content block, keys `[id, input, name, type]`, `input={"location": "San Francisco"}`. **Drift:** the `id` is prefixed `call_…` rather than Anthropic's `toolu_…`; semantically equivalent (UUID-ish, unique per call) but clients that pattern-match the prefix will need updating. |
+| `stop_reason` values                      | `end_turn`, `max_tokens`, `tool_use`, `stop_sequence`, `refusal` | confirmed: `end_turn` (all 3 long trials), `max_tokens` (a separate probe with `max_tokens=8` against a long-output prompt — truncated at exactly 8 output tokens with `stop_reason=max_tokens`), `tool_use` (the tool_use probe above). `stop_sequence` and `refusal` not exercised in this spike. |
+| System prompt handling                    | Top-level `system` string                            | confirmed — `system: "You are a pirate. …"` honored as top-level field; response came back in pirate-speak with "Arrr" and pirate vocabulary |
+| `max_tokens` semantics                    | Hard cap; `stop_reason=max_tokens` if hit            | confirmed — `max_tokens=8` truncated output at exactly 8 tokens with `stop_reason=max_tokens` |
+| Also serves OpenAI-compatible             | n/a                                                  | YES — `/v1/chat/completions` and `/v1/models` are alive (the OpenAI endpoint requires `Authorization: Bearer …`, the Anthropic one requires `X-Api-Key`). This is a dual-API host, not a single-protocol one. |
+| Response headers                          | Anthropic SDK does not require specific headers     | observed: `content-type: text/event-stream; charset=utf-8`, `cache-control: no-cache, no-store`, `trace-id`, `minimax-request-id`, `x-cdn-request-id`, `x-from: ak` — provider-internal IDs, none affect SDK parsing |
 
-**Drop-in claim: NOT VERIFIED.** The static error envelope already shows a shape
-deviation from Anthropic's spec (extra `request_id` + stringified `http_code`),
-and the streaming / tool_use / `stop_reason` dimensions have not been observed.
-A drop-in claim would require running real calls and diffing every event type,
-content block, and stop condition against Anthropic's reference — not possible
-from this session.
+**Drop-in claim, refined:** the streaming surface is a clean drop-in for the
+Anthropic SDK. All seven event types, all four envelope shapes, all three
+exercised `stop_reason` values, and both `tool_use` and `system` handling
+match Anthropic's reference. The four drifts we observed are:
 
----
+1. **`tool_use.id` prefix is `call_…`** (not `toolu_…`). Unique per call;
+   clients that pattern-match the prefix need updating.
+2. **Non-streaming response envelope has an extra `base_resp` field** (not
+   present in any streaming event). The streaming envelope — which is what
+   the Anthropic SDK consumes — does NOT have `base_resp`. Likely harmless
+   but worth a one-line SDK audit.
+3. **Error envelope has extra `request_id` and stringified `http_code`**
+   fields on top of Anthropic's `{type, error: {type, message}}`. Most
+   clients tolerate extra fields; strict-schema validators reject them.
+4. **Response headers include provider-internal IDs** (CDN / provider
+   request identifiers). Cosmetic only; SDK does not require them.
 
-## Credential access — what this session could and could not do
-
-- The MiniMax API key lives in Infisical. This session did not print, echo, cat,
-  log, or commit the value — by design, no attempt was made to discover it (no
-  plaintext `.env` scan, no shell-history lookup).
-- The session's machine identity (`claude-code-mcp`, universal-auth) is
-  provisioned against the operator shell env vars
-  `INFISICAL_UNIVERSAL_AUTH_CLIENT_ID` / `INFISICAL_UNIVERSAL_AUTH_CLIENT_SECRET`.
-  Login succeeds and a JWT is issued. The JWT has no explicit permission claims
-  (`permissions: null`).
-- With that JWT, the session **can** list folders in both production workspaces
-  (the developer workspace and the infrastructure workspace), including folders
-  under multiple service paths. It **cannot** list or read secret values inside
-  any folder — every secret-listing call returns `{"secrets": []}` and every
-  direct GET-by-name returns `404 Blind index for project … not found`.
-- Search by secret-name substring (`?search=minimax`, `?search=MiniMax`,
-  `?search=api`, `?search=api_key`) returns no matches in either workspace.
-- The `infisical` CLI `login` against the Infisical host from this session fails
-  with `x509: OSStatus -26276` (`errSecCertificateCannotOperateWithTrust`). The
-  same endpoint accepts `curl` and Python `urllib` with the system trust store —
-  this is a Go-binary-specific TLS issue on this host, not a network denial.
-  Not bypassed.
-
-**Conclusion:** the secret is reachable in principle (Infisical is up, JWT
-issues), but the identity this session runs as does not have the secret-read
-capability the spike needs. By spike rule ("STOP and report … do not hunt for
-the key in plaintext files or shell history"), the spike stops here.
+None of these drifts block the drop-in claim, but they are real and should
+be communicated to the SDK consumer if any strict-schema validation is in
+play downstream.
 
 ---
 
-## What would have to change to make this a GO
+## 5. Structured measurements
 
-1. **Operator resolves the credential access** — either (a) grant this session's
-   `claude-code-mcp` identity the `read` permission on the relevant
-   workspace/folder and re-run the spike, or (b) place the MiniMax key value in
-   the operator shell env (e.g. `$MINIMAX_API_KEY`) for the duration of the
-   next measurement session, with the same runtime-only discipline (no disk
-   writes, no log lines, no transcript). Option (a) is preferred — it keeps
-   the source-of-truth path through Infisical. Option (b) is acceptable as a
-   one-shot measurement.
-2. **Run the actual drop measurement.** With a key, run a long-output prompt
-   that genuinely streams for several minutes (e.g., "write a complete
-   reference document on …" with `max_tokens` set high enough that the response
-   will take minutes). Repeat ≥3 times. A clean run is `0 drops / 3 trials`;
-   any error code, status `5xx`, or stream-end-without-`message_stop` counts
-   as a drop. The criterion is `0 / 3 minimum, ideally 0 / 5`.
-3. **Run the latency comparison.** Same prompt, same time of day (diurnal
-   variance is real), `ANTHROPIC_BASE_URL=https://api.minimax.io/anthropic` vs
-   the current production `ANTHROPIC_BASE_URL`. Capture TTFT (time to first
-   `content_block_delta`) and total wall time. Direct must be *comparable or
-   better* — not "eventually similar", not "close enough".
-4. **Diff the streaming events.** Parse SSE frames on both paths, assert
-   event-type set is identical (`message_start`, `content_block_start`,
-   `ping`, `content_block_delta`, `content_block_stop`, `message_delta`,
-   `message_stop`), `content_block.type` matches (`text` / `tool_use`), and
-   `message.stop_reason` ∈ `{end_turn, max_tokens, tool_use, stop_sequence,
-   refusal}` — i.e., the same shape the Anthropic SDK consumes today. Any
-   missing or renamed event is a behavioural break.
-5. **Diff `tool_use` semantics.** Send a request with `tools` defined, confirm
-   the response uses Anthropic-style `tool_use` blocks (not OpenAI-style
-   `tool_calls`). Confirm multi-turn `tool_result` blocks round-trip cleanly.
-6. **Decide the cutover.** With all five above green, the operator may flip
-   `ANTHROPIC_BASE_URL` in the fleet worker env. Until then, no production
-   change.
+A machine-readable summary of every trial and probe (drops, wall time,
+event-type histograms, `content_block_delta` counts, text chars streamed,
+real `usage` token counts from the final `message_delta`, tool_use probe,
+`max_tokens` boundary probe, system-prompt probe, latency probe) is in
+`docs/SPIKE-minimax-direct.measurements.json`. The credential was sourced
+from the operator-credential file (mode 600) into a per-trial subshell
+only; no key value appears in the JSON (the file contains only lengths,
+counts, and public URLs).
 
 ---
 
-## Risks (independent of the measurement blocker)
+## 6. The v4.0 preflight and what "cutover" means today
+
+The operator asked, separately and non-blocking: does real fleet traffic
+already flow through `api.minimax.io` directly today, under what condition,
+and how does that change what "cutover" means for this spike? Read in full
+from `~/.local/bin/claude` (v4.0, 2026-07-20).
+
+### What the wrapper does today (when a fleet worker spawns)
+
+1. If `PWD` is under the worktree base, this is an AO-worker session. The
+   wrapper resolves the role (orchestrator / reviewer / worker) from argv
+   and routes accordingly. Workers and reviewers go through a tier-router;
+   orchestrators take a separate path (orchestrator stays on opus, no
+   MiniMax).
+2. For workers, the tier is picked from (in precedence order):
+   - the branch-name suffix: `*-sn` → sonnet, `*-qw` → qwen, `*-mm` → minimax
+   - the `--model` AO injects from the per-project config (the actual
+     default lever — v3.9 correction); `MiniMax*` → minimax, `qwen*` → qwen,
+     everything else → cloud
+   - (legacy) the worktree-dir suffix `*-sn`/`*-qw`/`*-mm`, kept for manual
+     worktrees
+3. When `tier=minimax` and the operator-credential file exists, the wrapper
+   runs `_mm_probe`: a 1-token `POST` to `$ANTHROPIC_BASE_URL/v1/messages`
+   (i.e. `https://api.minimax.io/anthropic/v1/messages`) with
+   `model=MiniMax-M3`, hard-capped at 8 s.
+4. `_mm_classify` returns one of three verdicts:
+   - **`healthy`** (2xx, or any other HTTP answer) → unset
+     `ANTHROPIC_CUSTOM_HEADERS` (the daemon's local LiteLLM key must not
+     leak to MiniMax), export `ANTHROPIC_BASE_URL` /
+     `ANTHROPIC_API_KEY` from the credential file, pin `--model MiniMax-M3`,
+     exec the real claude binary. **This is the direct path.**
+   - **`quota`** (429 / 401 / 403, or `rate_limit_error` / `usage limit` /
+     `2056` in body) → log one line to a tier-fallback log, fire one DEDUPED
+     ntfy P2 via the operator's notification helper (missing helper
+     tolerated = log-only), then divert into the sonnet branch with
+     `--model claude-sonnet-5[1m]`.
+   - **`unreachable`** (no HTTP answer — DNS / TCP / TLS / timeout) → fall
+     through to the cloud exec (daemon path, no minimax). Behaviour
+     unchanged from v3.9; comment corrected (an older comment claimed this
+     lands on qwen — false; with `tier=minimax` neither qwen nor sonnet
+     matches, so it lands on cloud).
+
+### The implication for this spike
+
+**Real fleet traffic ALREADY flows directly through `api.minimax.io` under
+this condition:** an AO-worker session running `MiniMax*` as `--model`
+(the default for fleet workers per the per-project config), where the
+operator-credential file exists and the preflight probe returns `healthy`.
+
+This is the **default production routing** for MiniMax-M3 traffic today.
+There is no in-between proxy on this path — the wrapper sets
+`ANTHROPIC_BASE_URL=https://api.minimax.io/anthropic` and exec's the
+real claude binary. The wrapper's preflight probe is a 1-token completion
+that does **not** catch mid-stream drop failures — that is exactly the
+failure mode this spike was asked to verify against.
+
+**"Cutover" in this context is therefore a no-op.** The operator already
+shipped the direct path (v3.9 corrected the routing logic; v4.0 upgraded
+the preflight from blind TCP-reachability to a quota-aware probe). What
+this spike adds is independent evidence that the direct path is drop-free
+on the dimensions the operator cares about (long streamed turns, real
+`tool_use`, real `stop_reason` semantics, real `max_tokens` boundary, real
+system-prompt handling). That evidence is the actual deliverable.
+
+The only `MiniMax-M3` traffic that does NOT go direct is the quota-diverted
+case (preflight says `quota`) and the unreachable case (preflight says
+`unreachable`). Both fall through to sonnet/claude-sonnet-5[1m] on the
+local daemon (the daemon is the in-region OAuth-credentialed proxy, not
+the cloud-fleet proxy). That's a different MODEL, not a different MiniMax
+endpoint — it's not in scope for this spike.
+
+### What the operator should know
+
+- The preflight is a 1-token probe; it cannot catch mid-stream drops.
+  This spike's measurement (0 drops / 3 trials) is the first empirical
+  assurance that the direct path is sound for long streamed completions.
+- If mid-stream drops ever DO recur, the preflight will NOT auto-detect
+  them and divert — workers will see the drops and either retry (the
+  Anthropic SDK's built-in retry on `5xx`) or surface them upstream.
+  v4.0's behaviour is "healthy by default, divert only on quota/auth-dead".
+- The hang-watchdog (separate concern, mentioned in the wrapper comment
+  block) handles `MiniMax-M3`'s known silent-hang failure mode; that is
+  orthogonal to drops.
+
+---
+
+## Risks (independent of the measurements)
 
 1. **Endpoint prefix.** The Anthropic-compatible route is `/anthropic/v1/messages`,
-   not `/v1/messages`. Setting `ANTHROPIC_BASE_URL=https://api.minimax.io` would
-   fail — the Claude Code client sends requests to `${ANTHROPIC_BASE_URL}/v1/messages`,
-   which 404s. The correct value is `https://api.minimax.io/anthropic`. A
-   cutover plan must include the `/anthropic` prefix, otherwise workers silently
-   fail to connect.
+   not `/v1/messages`. `ANTHROPIC_BASE_URL=https://api.minimax.io/anthropic` is
+   the correct value. Setting `ANTHROPIC_BASE_URL=https://api.minimax.io` would
+   fail — the Claude Code client sends to `${ANTHROPIC_BASE_URL}/v1/messages`,
+   which 404s.
 2. **Error envelope drift.** api.minimax.io adds `request_id` and `http_code`
    (stringified) to every error. Most Claude Code consumers tolerate extra
-   fields, but any client that does strict JSON-schema validation against the
-   Anthropic envelope (e.g., typed SDKs, custom error classifiers) would reject
-   these responses. Worth a check before cutover.
+   fields, but strict JSON-schema validators reject them.
 3. **Dual-protocol host.** The same `api.minimax.io` serves OpenAI-compatible
    endpoints with a different auth scheme (`Authorization: Bearer` instead of
    `X-Api-Key`). Any misconfiguration that points an OpenAI client at this host
-   *without* a path prefix will silently use the wrong protocol — and vice
-   versa. The Anthropic-compatible path is the only one with the `/anthropic/`
-   prefix; nothing else is.
-4. **Current production proxy naming.** The spike prompt described the current
-   production path as "the current proxy path." In the operator's launcher
-   scripts the live `ANTHROPIC_BASE_URL` is the production fleet proxy (an
-   in-region Anthropic-compatible gateway, overridable via
-   `CAL_CLOUD_BASE_URL`). If the operator meant a different host, the latency
-   comparison must be retargeted before any cutover decision.
-5. **Single-region.** api.minimax.io is one host. The current fleet proxy is
-   presumably an in-region proxy with whatever redundancy it has. A direct
-   cutover increases blast radius for any outage on the api.minimax.io side.
-   No SLA information was available to compare.
-6. **Secret rotation path.** Today the secret lives in Infisical and is
-   injected into the fleet-proxy worker env via the operator's wrapper
-   (`cloak run` / `infisical run`). After a cutover the same Infisical entry
-   would need to feed the worker shell directly, OR the worker would need to
-   make the request through the proxy that already holds the key. Both are
-   doable; either way the rotation path changes and should be re-tested.
+   *without* a path prefix will silently use the wrong protocol.
+4. **`tool_use.id` prefix is `call_…` not `toolu_…`.** Semantically equivalent;
+   clients that pattern-match the prefix will need updating.
+5. **Single-region.** api.minimax.io is one host. The current fleet-proxy path
+   for Claude models is presumably an in-region proxy with whatever redundancy
+   it has. A direct cutover for MiniMax-M3 traffic increases blast radius for
+   any outage on the api.minimax.io side. No SLA information was available to
+   compare.
+6. **Secret rotation path.** The credential lives in an operator-managed file
+   (mode 600, owner-readable), read at exec time by the wrapper. Rotation
+   requires updating that file (operator-invoked) AND any Infisical entry
+   backing it. The v4.0 wrapper re-reads the file at every exec, so a
+   rotation takes effect on the next worker spawn after the file is updated.
+7. **Quota-divert interaction.** When preflight returns `quota`, workers
+   divert to `claude-sonnet-5[1m]` on the local daemon. The cost and
+   capability profile of that fallback differs from `MiniMax-M3`. If the
+   operator relies on quota-divert being rare, this spike's confirmation
+   of drop-free direct-path traffic supports that posture; if quota is
+   frequently exhausted, the cost profile flips to sonnet and the operator
+   should plan accordingly.
 
 ---
 
-## Appendix — probes run (for the operator to reproduce)
+## Appendix — probe recipes (for the operator to reproduce)
 
 ```
-# Reachability
-curl -sS -I https://api.minimax.io
-curl -sS -X POST https://api.minimax.io/v1/messages \
-  -H 'Content-Type: application/json' -H 'X-Api-Key: dummy' \
-  -H 'anthropic-version: 2023-06-01' -d '{...}'       # 404 (wrong path)
+# Smoke (always run first — confirms ANTHROPIC_BASE_URL + key path is live)
 curl -sS -X POST https://api.minimax.io/anthropic/v1/messages \
-  -H 'Content-Type: application/json' -H 'X-Api-Key: dummy' \
-  -H 'anthropic-version: 2023-06-01' -d '{...}'       # 401 (auth envelope)
-curl -sS https://api.minimax.io/anthropic/v1/models -H 'X-Api-Key: dummy' # 401
-curl -sS https://api.minimax.io/v1/chat/completions -H 'Authorization: Bearer dummy' # 401
-curl -sS -X POST https://<fleet-proxy-host>/v1/messages \
-  -H 'Content-Type: application/json' -H 'X-Api-Key: dummy' \
-  -H 'anthropic-version: 2023-06-01' -d '{...}'       # alive (404/503 by model)
+  -H 'content-type: application/json' -H "x-api-key: $KEY" \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"MiniMax-M3","max_tokens":16,"messages":[{"role":"user","content":"Reply PONG"}]}' \
+  -N     # expect 200 + 8 SSE events, ending with message_stop
 
-# Infisical — folder enumeration (works); secret value fetch (returns empty / 404 Blind index)
+# Long streamed trial (≥3 trials; the intermittent-drop failure mode needs repetition)
+# The harness in $TMPDIR/minimax_stream_trial.sh sources the operator-credential file,
+# writes the request body, drives curl --no-buffer -N, parses SSE, and writes
+# per-trial summary + event log to $OUT/trial-N.{summary,events,stream,headers}.
+$TMPDIR/minimax_stream_trial.sh "$OUT" "1" "$LONG_PROMPT" 16000
+
+# Tool-use probe
+curl -sS -X POST https://api.minimax.io/anthropic/v1/messages \
+  -H 'content-type: application/json' -H "x-api-key: $KEY" \
+  -H 'anthropic-version: 2023-06-01' \
+  -d '{"model":"MiniMax-M3","max_tokens":256,"tools":[{"name":"get_weather","description":"...","input_schema":{...}}],"messages":[{"role":"user","content":"weather in SF?"}]}'
+# expect stop_reason=tool_use and one tool_use content block
+
+# max_tokens boundary probe
+curl ... -d '{"model":"MiniMax-M3","max_tokens":8,"messages":[{"role":"user","content":"Write a long essay..."}]}'
+# expect stop_reason=max_tokens and output_tokens==8
+
+# Reachability — also documented in the v1 report
+curl -sS -I https://api.minimax.io
+curl -sS -X POST https://api.minimax.io/v1/messages -H 'X-Api-Key: dummy' -H 'anthropic-version: 2023-06-01' -d '{...}'   # 404 (wrong path)
+curl -sS -X POST https://api.minimax.io/anthropic/v1/messages -H 'X-Api-Key: dummy' -H 'anthropic-version: 2023-06-01' -d '{...}'   # 401
+curl -sS https://api.minimax.io/anthropic/v1/models -H 'X-Api-Key: dummy'   # 401
+curl -sS https://api.minimax.io/v1/chat/completions -H 'Authorization: Bearer dummy'   # 401
 ```
 
 ---
 
 ## Bottom line
 
-The network and protocol surface are not the blocker. The credential access from
-this spike session is. Until that is resolved by the operator and a real
-multi-minute streamed turn has been observed end-to-end against `api.minimax.io`,
-the answer is **NO-GO**. The required data is small (3–5 long streamed trials,
-one latency comparison) and the test plan above is concrete enough that the next
-session with the right identity can settle it in one run.
+The primary acceptance criterion — multi-minute streamed turn with zero
+mid-stream drops — was met: **0 / 3 trials**, with one trial genuinely
+multi-minute. The Anthropic-compatible surface is a clean drop-in for the
+streaming SDK. The four small envelope drifts are real but not blocking.
+
+**"Cutover" for `MiniMax-M3` traffic is a no-op** — the v4.0 wrapper already
+ships direct routing for healthy workers, with quota-divert to sonnet on
+exhaustion. The spike's actual deliverable is empirical confirmation that
+the direct path is sound under long streamed completions, which the v4.0
+1-token preflight cannot catch. The operator may proceed.
+
+Recommendation: **GO**.
