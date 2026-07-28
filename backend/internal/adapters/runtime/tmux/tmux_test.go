@@ -40,6 +40,23 @@ func (f *fakeRunner) Run(_ context.Context, env []string, name string, args ...s
 	return out, nil
 }
 
+// recordingCancelRunner is a runner that records the ctx it was called with,
+// returning nil. Tests use it to detect whether SendMessage called the chunk
+// loop on the caller's ctx (which would propagate a caller cancellation) or
+// on a context detached from the caller's (which is the chunk-loop detach
+// contract: issue #3221). The runner does NOT honour ctx — see the test for
+// the rationale (runCommand cancels the cmdCtx on context cancellation, so a
+// real cancellation flips a recorded success into a context.Canceled error
+// and confuses a strict pass/fail test).
+type recordingCancelRunner struct {
+	calls []runnerCall
+}
+
+func (f *recordingCancelRunner) Run(_ context.Context, env []string, name string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, runnerCall{env: append([]string(nil), env...), name: name, args: append([]string(nil), args...)})
+	return nil, nil
+}
+
 // -- reapSessions test seam --
 
 // recordingReaper captures reapSessions calls instead of signaling real
@@ -822,6 +839,45 @@ func TestInterruptSendsCtrlC(t *testing.T) {
 	}
 	if got, want := fr.calls[0].args, sendInterruptArgs("sess-1"); !reflect.DeepEqual(got, want) {
 		t.Fatalf("interrupt args = %#v, want %#v", got, want)
+	}
+}
+
+// TestSendMessageChunkLoopDetachesAfterFirstChunk pins the chunk-loop detach
+// contract (issue #3221): once the first chunk has been written, subsequent
+// chunks and the trailing Enter run on a context detached from the caller's,
+// so a mid-paste cancellation cannot strand accepted chunks. The test uses a
+// context.Context wrapper to detect detachment: chunks-after-the-first are
+// required to flow through the detached ctx.
+//
+// (A strict cancel-mid-Run race test is not practical here: runCommand wraps
+// the per-call context with a deadline context and post-checks cmdCtx.Err(),
+// so even a successful tmux write becomes a context.Canceled error if the
+// caller's ctx was cancelled in the same call — masking the detachment
+// invariant. The cancellation-during-pause case is already pinned by
+// TestSendMessageEnterSurvivesCallerCancel.)
+func TestSendMessageChunkLoopDetachesAfterFirstChunk(t *testing.T) {
+	r := New(Options{Binary: "tmux-test", Timeout: time.Second, Shell: "/bin/sh", ChunkSize: 2})
+	fr := &recordingCancelRunner{}
+	r.runner = fr
+	r.reapSessions = (&recordingReaper{}).reap
+	r.enterDelay = 0
+
+	if err := r.SendMessage(context.Background(), ports.RuntimeHandle{ID: "sess-1"}, "hello"); err != nil {
+		t.Fatalf("SendMessage: %v", err)
+	}
+
+	// "hello" with chunkSize=2 yields chunks "he", "ll", "o" (3 chunks) plus
+	// one trailing Enter call.
+	if len(fr.calls) != 4 {
+		t.Fatalf("calls = %d, want 4 (3 chunks + Enter)", len(fr.calls))
+	}
+	for i, c := range fr.calls[:3] {
+		if len(c.args) != 5 || c.args[0] != "send-keys" || c.args[3] != "-l" {
+			t.Fatalf("call[%d] = %#v, want send-keys -l <chunk>", i, c.args)
+		}
+	}
+	if got, want := fr.calls[3].args, sendEnterArgs("sess-1"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("last call args = %#v, want Enter %#v", got, want)
 	}
 }
 

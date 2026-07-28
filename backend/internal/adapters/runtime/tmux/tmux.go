@@ -413,10 +413,23 @@ func (r *Runtime) SendMessage(ctx context.Context, handle ports.RuntimeHandle, m
 	if err != nil {
 		return err
 	}
+	// enterCtx is reused for chunk writes, the optional pre-Enter pause, and
+	// the trailing Enter. It starts as the caller's ctx so a cancellation
+	// BEFORE any chunk is accepted cleanly aborts the send (no chunks means
+	// nothing to strand). Once the first chunk has been accepted by tmux, the
+	// context is swapped for a detached, deadline-bounded one — a mid-paste
+	// cancellation then cannot strand the chunks already in the pane without
+	// a trailing Enter (issue #3221). The same detached context covers the
+	// remainder of the chunks, the pre-Enter pause, and the Enter send.
 	enterCtx := ctx
 	if message != "" {
-		for _, chunk := range chunks(message, r.chunkSize) {
-			if _, err := r.run(ctx, sendKeysLiteralArgs(id, chunk)...); err != nil {
+		for i, chunk := range chunks(message, r.chunkSize) {
+			if i > 0 && enterCtx == ctx {
+				var cancel context.CancelFunc
+				enterCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), r.enterDelay+5*time.Second)
+				defer cancel()
+			}
+			if _, err := r.run(enterCtx, sendKeysLiteralArgs(id, chunk)...); err != nil {
 				return fmt.Errorf("tmux runtime: send message %s: %w", id, err)
 			}
 		}
@@ -430,10 +443,17 @@ func (r *Runtime) SendMessage(ctx context.Context, handle ports.RuntimeHandle, m
 		// the Enter are detached from the caller's cancellation (bounded by
 		// their own timeout instead): abandoning mid-pause would strand an
 		// unsubmitted draft that a retried send would then double-paste.
-		var cancel context.CancelFunc
-		enterCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), r.enterDelay+5*time.Second)
-		defer cancel()
 		if r.enterDelay > 0 {
+			// If we still have the caller's ctx here it means the message had
+			// zero chunks (impossible under the `message != ""` branch) or the
+			// chunk loop wrote everything without the i>0 transition. Switch to
+			// the detached ctx before pausing so a late caller cancellation
+			// cannot cut the pause short and leave Enter undelivered.
+			if enterCtx == ctx {
+				var cancel context.CancelFunc
+				enterCtx, cancel = context.WithTimeout(context.WithoutCancel(ctx), r.enterDelay+5*time.Second)
+				defer cancel()
+			}
 			select {
 			case <-enterCtx.Done():
 				return enterCtx.Err()
