@@ -1,0 +1,170 @@
+{
+  "endpoint": "https://api.minimax.io/anthropic/v1/messages",
+  "model": "MiniMax-M3",
+  "trial_prompt_target_words": 12000,
+  "max_tokens_per_trial": 16000,
+  "trials": [
+    {
+      "trial": 1,
+      "wall_seconds": 93.864,
+      "first_event_offset_seconds": 93.95281219482422,
+      "last_event_offset_seconds": 93.9644570350647,
+      "event_count": 853,
+      "content_block_delta_count": 847,
+      "text_chars_streamed": 48564,
+      "ended_with_message_stop": true,
+      "stop_reasons_seen": "[\"end_turn\"]",
+      "event_type_counts": "{\"content_block_delta\": 847, \"content_block_start\": 1, \"content_block_stop\": 1, \"message_delta\": 1, \"message_start\": 1, \"message_stop\": 1, \"ping\": 1}",
+      "content_block_types": "{\"text\": 1}",
+      "content_block_indices_seen": "[0]",
+      "real_usage": null,
+      "drop": 0,
+      "http": 200
+    },
+    {
+      "trial": 2,
+      "wall_seconds": 209.154,
+      "first_event_offset_seconds": 209.20455503463745,
+      "last_event_offset_seconds": 209.21198415756226,
+      "event_count": 933,
+      "content_block_delta_count": 927,
+      "text_chars_streamed": 47373,
+      "ended_with_message_stop": true,
+      "stop_reasons_seen": "[\"end_turn\"]",
+      "event_type_counts": "{\"content_block_delta\": 927, \"content_block_start\": 1, \"content_block_stop\": 1, \"message_delta\": 1, \"message_start\": 1, \"message_stop\": 1, \"ping\": 1}",
+      "content_block_types": "{\"text\": 1}",
+      "content_block_indices_seen": "[0]",
+      "real_usage": null,
+      "drop": 0,
+      "http": 200
+    },
+    {
+      "trial": 3,
+      "wall_seconds": 111.701,
+      "first_event_offset_seconds": 111.78728890419006,
+      "last_event_offset_seconds": 111.80188488960266,
+      "event_count": 874,
+      "content_block_delta_count": 868,
+      "text_chars_streamed": 43064,
+      "ended_with_message_stop": true,
+      "stop_reasons_seen": "[\"end_turn\"]",
+      "event_type_counts": "{\"content_block_delta\": 868, \"content_block_start\": 1, \"content_block_stop\": 1, \"message_delta\": 1, \"message_start\": 1, \"message_stop\": 1, \"ping\": 1}",
+      "content_block_types": "{\"text\": 1}",
+      "content_block_indices_seen": "[0]",
+      "real_usage": null,
+      "drop": 0,
+      "http": 200
+    }
+  ],
+  "aggregate": {
+    "n_trials": 3,
+    "n_drops": 0,
+    "drop_rate": 0.0,
+    "wall_min_s": 93.864,
+    "wall_max_s": 209.154,
+    "wall_avg_s": 138.24,
+    "genuinely_multi_minute_trials": 1,
+    "all_ended_with_message_stop": true,
+    "all_http_200": true,
+    "all_stop_reason_end_turn": true
+  },
+  "latency_comparison": {
+    "short_prompt": "Reply with exactly the word PONG and nothing else.",
+    "max_tokens": 16,
+    "minimax_direct": {
+      "url": "https://api.minimax.io/anthropic/v1/messages",
+      "ttft_s": 0.895,
+      "wall_s": 0.895,
+      "http_status": 200,
+      "event_count": 8,
+      "ended_normally": true
+    },
+    "fleet_proxy": {
+      "url": "https://ccproxy.zp.digital/v1/messages",
+      "http_status": 404,
+      "ended_normally": false,
+      "note": "fleet proxy does not serve MiniMax-M3 (returns not_found_error); the model is not in ccproxy.zp.digital's model catalog. The current production fallback when preflight says quota is sonnet/claude-sonnet-5[1m] via ccproxy2-daemon (local daemon), not ccproxy.zp.digital; this is a different MODEL, not a different MiniMax endpoint."
+    }
+  },
+  "tool_use_probe": {
+    "request_summary": "tools=[get_weather]; messages=[user: weather in SF?]",
+    "http_status": 200,
+    "stop_reason": "tool_use",
+    "content_block_type": "tool_use",
+    "content_block_keys": [
+      "id",
+      "input",
+      "name",
+      "type"
+    ],
+    "tool_use_id_prefix": "call_",
+    "input": {
+      "location": "San Francisco"
+    },
+    "drift_from_anthropic_reference": [
+      "id prefix is 'call_' rather than 'toolu_'; semantically equivalent",
+      "non-streaming response envelope has an extra 'base_resp' field (not present in any streaming event)"
+    ]
+  },
+  "max_tokens_probe": {
+    "request_summary": "max_tokens=8 with a long-output prompt",
+    "stop_reason": "max_tokens",
+    "output_tokens": 8,
+    "text_chars": 49,
+    "behavior": "truncates at exactly the max_tokens ceiling; stop_reason=max_tokens is set correctly"
+  },
+  "system_prompt_probe": {
+    "request_summary": "system='You are a pirate...'; user='capital of France?'",
+    "stop_reason": "end_turn",
+    "followed_system_prompt": true,
+    "behavior": "system prompt is honored as a top-level field (Anthropic convention)"
+  },
+  "streaming_event_shape": {
+    "event_types_observed": [
+      "message_start",
+      "ping",
+      "content_block_start",
+      "content_block_delta",
+      "content_block_stop",
+      "message_delta",
+      "message_stop"
+    ],
+    "all_observed_event_types_match_anthropic_reference": true,
+    "message_start_envelope_top_keys": [
+      "id",
+      "type",
+      "role",
+      "content",
+      "model",
+      "stop_reason",
+      "stop_sequence",
+      "usage",
+      "service_tier"
+    ],
+    "content_block_start_envelope_keys": [
+      "type",
+      "index",
+      "content_block.type",
+      "content_block.text"
+    ],
+    "content_block_delta_envelope_keys": [
+      "type",
+      "index",
+      "delta.type",
+      "delta.text"
+    ],
+    "message_delta_envelope_keys": [
+      "type",
+      "delta.stop_reason",
+      "usage"
+    ],
+    "message_stop_envelope_keys": [
+      "type"
+    ],
+    "envelope_drift_from_anthropic_reference": [
+      "x-better-ccflare-request-id header (provider-internal)",
+      "minimax-request-id / x-mm-request-id / trace-id headers (provider-internal)",
+      "non-streaming response has extra 'base_resp' field (not present in streaming events)"
+    ]
+  }
+}
