@@ -453,6 +453,27 @@ func TestGetRestoreCommandFallsBackToDerivedUUID(t *testing.T) {
 	}
 }
 
+func TestGetRestoreCommandAppliesAgentConfigModel(t *testing.T) {
+	// Restore must assemble its argv through the same model-flag logic as a
+	// fresh launch: a project's configured model must survive
+	// `ao session restore`, not just a fresh spawn.
+	p := &Plugin{resolvedBinary: "claude"}
+	cmd, ok, err := p.GetRestoreCommand(context.Background(), ports.RestoreConfig{
+		Permissions: ports.PermissionModeBypassPermissions,
+		Config:      ports.AgentConfig{Model: "claude-opus-5[1m]"},
+		Session: ports.SessionRef{
+			ID:       "sess-r",
+			Metadata: map[string]string{ports.MetadataKeyAgentSessionID: "claude-native-1"},
+		},
+	})
+	if err != nil || !ok {
+		t.Fatalf("restore = (ok=%v, err=%v), want ok", ok, err)
+	}
+	if !containsSubsequence(cmd, []string{"--model", "claude-opus-5[1m]"}) {
+		t.Fatalf("restore command %#v missing --model flag from project agent config", cmd)
+	}
+}
+
 func TestGetRestoreCommandFalseWithoutSessionID(t *testing.T) {
 	cases := []struct {
 		name string

@@ -168,10 +168,7 @@ func (p *Plugin) GetLaunchCommand(ctx context.Context, cfg ports.LaunchConfig) (
 	}
 	appendPermissionFlags(&cmd, permissions)
 	appendToolFlags(&cmd, cfg.AllowedTools, cfg.DisallowedTools)
-
-	if model := strings.TrimSpace(cfg.Config.Model); model != "" {
-		cmd = append(cmd, "--model", model)
-	}
+	appendModelFlag(&cmd, cfg.Config.Model)
 
 	systemPrompt, err := resolveSystemPrompt(cfg)
 	if err != nil {
@@ -246,6 +243,7 @@ func (p *Plugin) GetRestoreCommand(ctx context.Context, cfg ports.RestoreConfig)
 	cmd = make([]string, 0, 7)
 	cmd = append(cmd, binary)
 	appendPermissionFlags(&cmd, cfg.Permissions)
+	appendModelFlag(&cmd, cfg.Config.Model)
 	systemPrompt, err := resolveRestoreSystemPrompt(cfg)
 	if err != nil {
 		return nil, false, err
@@ -437,6 +435,16 @@ func appendPermissionFlags(cmd *[]string, permissions ports.PermissionMode) {
 		*cmd = append(*cmd, "--permission-mode", "auto")
 	case ports.PermissionModeBypassPermissions:
 		*cmd = append(*cmd, "--permission-mode", "bypassPermissions")
+	}
+}
+
+// appendModelFlag emits --model for a configured model, shared by fresh
+// launch and restore so a restored session applies the same
+// orchestrator/worker model as a fresh spawn rather than falling back to the
+// user's CLI default.
+func appendModelFlag(cmd *[]string, model string) {
+	if model := strings.TrimSpace(model); model != "" {
+		*cmd = append(*cmd, "--model", model)
 	}
 }
 
